@@ -1,0 +1,47 @@
+<div class="cacheffstat-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>Cache Efficiency Statistics</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <div class="marginBot5">
+                <label class="checkbox_label" for="cacheffstat_enabled">
+                    <input id="cacheffstat_enabled" type="checkbox">
+                    <span>Enabled</span>
+                </label>
+                <small>Shows a button next to the message input that opens cache efficiency statistics for the current chat. When off, the button is hidden and nothing is calculated.</small>
+            </div>
+            <div class="marginBot5">
+                <label class="checkbox_label" for="cacheffstat_show_indicator">
+                    <input id="cacheffstat_show_indicator" type="checkbox">
+                    <span>Show live indicator</span>
+                </label>
+                <small>Displays a small percentage badge next to the input button with the current cache efficiency. Updates when the chat changes.</small>
+            </div>
+            <hr class="sysHR">
+            <div class="marginBot5">
+                <div id="cacheffstat_show_stats_button" class="menu_button menu_button_icon">
+                    <i class="fa-solid fa-chart-pie"></i>
+                    <span>Show statistics now</span>
+                </div>
+                <small>Opens the same statistics popup as the input button.</small>
+            </div>
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b><i class="fa-solid fa-circle-info"></i> How it works</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <ul class="margin0">
+                        <li>The extension treats everything except the latest message as a potential cache hit: that content was already part of previous requests and a provider with prompt caching can reuse it.</li>
+                        <li>The latest message is the new, uncached content. The boundary between the two is the <b>caching end</b>.</li>
+                        <li>The popup shows 60 characters around the caching end so you can see exactly where the boundary falls.</li>
+                        <li>Swipes (alternative message versions) are not calculated; only the selected message text counts.</li>
+                        <li>Characters are used as a proxy for tokens (roughly 4 chars ≈ 1 token). Actual provider caching depends on the provider's own tokenization and minimum cache sizes.</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>

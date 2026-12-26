@@ -1,0 +1,14 @@
+{
+    "name": "st-cacheeffstat",
+    "version": "1.0.0",
+    "private": true,
+    "description": "SillyTavern extension: calculates potential prompt caching efficiency from chat history",
+    "license": "MIT",
+    "type": "module",
+    "scripts": {
+        "test": "node --test test/*.test.mjs"
+    },
+    "engines": {
+        "node": ">=18"
+    }
+}
