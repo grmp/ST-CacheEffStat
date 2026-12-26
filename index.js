@@ -27,7 +27,7 @@ let settings = { ...defaultSettings };
 
 // In-memory capture store, session-only. Prompt content is never
 // persisted to extension settings or disk. Each entry: {
-//   seq, chatId, type, timestamp, messageCount, text, length }
+//   seq, chatKey, type, timestamp, messageCount, text, length }
 const sentPrompts = [];
 let captureCounter = 0;
 
@@ -79,34 +79,53 @@ function saveSettings() {
 }
 
 /**
- * Returns the current chat id via the SillyTavern context. Captures are
- * compared per chat so switching chats never mixes unrelated prompts.
+ * Returns a composite key for the current chat: character (or group)
+ * identity plus chat id. getCurrentChatId() alone is only the chat file
+ * name, which can collide across characters; the composite key keeps
+ * captures of different characters and groups strictly separated.
  */
-function currentChatId() {
+function currentChatKey() {
     try {
         const ctx = globalThis.SillyTavern?.getContext?.();
-        const id = ctx?.getCurrentChatId?.();
-        if (id) return String(id);
+        if (!ctx) return 'unknown';
+        const chatId = String(ctx.getCurrentChatId?.() || ctx.chatId || 'unknown');
+        const groupId = ctx.groupId;
+        if (groupId !== undefined && groupId !== null && groupId !== '') {
+            return `group:${groupId}:${chatId}`;
+        }
+        const character = ctx.characters?.[ctx.characterId];
+        const characterKey = character?.avatar || character?.name || String(ctx.characterId ?? 'unknown');
+        return `char:${characterKey}:${chatId}`;
     } catch {
-        // Context unavailable; fall through to the shared fallback id.
+        return 'unknown';
     }
-    return 'unknown';
 }
 
 /**
- * Serializes a sent prompt (the message array handed to the generate
- * interceptor) into one canonical string. Only message.mes is read: that
- * is the selected swipe, alternatives in message.swipes are never included.
+ * Flattens an OpenAI-style message content to plain text. String content
+ * is used as-is; multimodal content arrays contribute their text parts
+ * (image/audio parts carry no cacheable text).
  */
-function serializeSentPrompt(chatMessages) {
-    if (!Array.isArray(chatMessages)) return '';
+function contentToText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        return content.map(part => (part && typeof part.text === 'string') ? part.text : '').join('');
+    }
+    return '';
+}
+
+/**
+ * Serializes an OpenAI-style messages array ({role, content}) into one
+ * canonical string. Only the content that is actually sent is included:
+ * SillyTavern resolves swipes before assembly, so alternative swipes never
+ * appear in these payloads.
+ */
+function serializeApiMessages(messages) {
     const parts = [];
-    for (const m of chatMessages) {
+    for (const m of messages) {
         if (!m || typeof m !== 'object') continue;
-        const role = m.is_system ? 'system' : (m.is_user ? 'user' : 'assistant');
-        const name = typeof m.name === 'string' && m.name ? `:${m.name}` : '';
-        const text = typeof m.mes === 'string' ? m.mes : '';
-        parts.push(`[${role}${name}] ${text}`);
+        const role = typeof m.role === 'string' && m.role ? m.role : 'unknown';
+        parts.push(`[${role}] ${contentToText(m.content)}`);
     }
     return parts.join('\n');
 }
@@ -125,22 +144,74 @@ function longestCommonPrefix(a, b) {
  * Stores one sent prompt in the session-only capture store and refreshes
  * the live indicator.
  */
-function captureSentPrompt(chatMessages, type) {
-    if (!Array.isArray(chatMessages)) return;
-    const text = serializeSentPrompt(chatMessages);
+function captureSentPrompt(text, { type = 'unknown', messageCount = null } = {}) {
+    if (typeof text !== 'string') return;
     captureCounter++;
     sentPrompts.push({
         seq: captureCounter,
-        chatId: currentChatId(),
-        type: typeof type === 'string' && type ? type : 'unknown',
+        chatKey: currentChatKey(),
+        type,
         timestamp: Date.now(),
-        messageCount: chatMessages.length,
+        messageCount,
         text,
         length: text.length,
     });
     while (sentPrompts.length > MAX_CAPTURED_PROMPTS) sentPrompts.shift();
     console.log(`[${MODULE_NAME}] Captured send #${captureCounter}: ${text.length} chars, type=${type}`);
     updateIndicator();
+}
+
+/**
+ * Handler for CHAT_COMPLETION_SETTINGS_READY. SillyTavern emits this with
+ * the final generate_data immediately before sending a chat completion
+ * request: generate_data.messages is the message list AFTER context-limit
+ * truncation and prompt assembly. Read-only observation.
+ */
+function onChatCompletionSettingsReady(generateData) {
+    if (!settings.enabled) return;
+    try {
+        if (!generateData || !Array.isArray(generateData.messages)) return;
+        captureSentPrompt(serializeApiMessages(generateData.messages), {
+            type: typeof generateData.type === 'string' && generateData.type ? generateData.type : 'unknown',
+            messageCount: generateData.messages.length,
+        });
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] Failed to capture chat completion prompt`, error);
+    }
+}
+
+/**
+ * Handler for GENERATE_AFTER_DATA. SillyTavern emits this with the final
+ * generate_data for text completion requests (generate_data.prompt is the
+ * assembled prompt string after context-limit truncation). The second
+ * argument is the dryRun flag: dry runs are not sent and are skipped.
+ *
+ * The chat-completion path emits this event too, but with an array prompt;
+ * those sends are captured via CHAT_COMPLETION_SETTINGS_READY instead, so
+ * array prompts are skipped here to capture every send exactly once.
+ */
+function onGenerateAfterData(generateData, dryRun) {
+    if (!settings.enabled) return;
+    if (dryRun === true) return;
+    try {
+        if (!generateData || typeof generateData !== 'object') return;
+        if (Array.isArray(generateData.prompt)) return;
+        let text = null;
+        let messageCount = null;
+        if (typeof generateData.prompt === 'string') {
+            text = generateData.prompt;
+        } else if (Array.isArray(generateData.messages)) {
+            text = serializeApiMessages(generateData.messages);
+            messageCount = generateData.messages.length;
+        }
+        if (text === null) return;
+        captureSentPrompt(text, {
+            type: typeof generateData.type === 'string' && generateData.type ? generateData.type : 'unknown',
+            messageCount,
+        });
+    } catch (error) {
+        console.warn(`[${MODULE_NAME}] Failed to capture text completion prompt`, error);
+    }
 }
 
 /**
@@ -154,7 +225,8 @@ function captureSentPrompt(chatMessages, type) {
  * - append:     the previous prompt is a strict prefix of the current one
  * - truncated:  the current prompt is a strict prefix of the previous one
  * - diverged:   the prompts differ inside the previous prompt (message
- *               edited, swipe changed, regenerated content)
+ *               edited, swipe changed, regenerated content, or context
+ *               truncation dropping old messages)
  */
 function compareSentPrompts(current, previous) {
     const lcp = longestCommonPrefix(current.text, previous.text);
@@ -201,8 +273,8 @@ function compareSentPrompts(current, previous) {
  * fewer than two prompts were captured for it this session.
  */
 function getComparison() {
-    const chatId = currentChatId();
-    const mine = sentPrompts.filter(p => p.chatId === chatId);
+    const key = currentChatKey();
+    const mine = sentPrompts.filter(p => p.chatKey === key);
     if (mine.length < 2) return null;
     return compareSentPrompts(mine[mine.length - 1], mine[mine.length - 2]);
 }
@@ -211,8 +283,8 @@ function getComparison() {
  * Number of prompts captured this session for the current chat.
  */
 function getCapturedCount() {
-    const chatId = currentChatId();
-    return sentPrompts.filter(p => p.chatId === chatId).length;
+    const key = currentChatKey();
+    return sentPrompts.filter(p => p.chatKey === key).length;
 }
 
 /**
@@ -249,7 +321,7 @@ const DIVERGENCE_NOTES = {
     append: 'Append-only: the previous prompt is fully contained in the current one — ideal for caching.',
     identical: 'Identical prompts (e.g. regenerate or swipe without changes) — fully cacheable.',
     truncated: 'The current prompt is a prefix of the previous one (messages were removed) — fully cacheable.',
-    diverged: 'The prompts diverge inside the previous prompt (message edited, swipe changed or regenerated) — the cache breaks at the marked position.',
+    diverged: 'The prompts diverge inside the previous prompt (message edited, swipe changed, regenerated, or old messages dropped by context truncation) — the cache breaks at the marked position.',
 };
 
 /**
@@ -261,7 +333,7 @@ function buildStatsHtml(comparison, capturedCount) {
         return `<div class="cacheffstat-popup">
             <p>Not enough data for a comparison in this chat yet.</p>
             <p>Captured sends this session: ${formatNumber(capturedCount)}. At least two sent prompts are needed — send another message and reopen this popup.</p>
-            <small>Captures are session-only and are lost on reload. The extension observes sent prompts through a read-only generate interceptor.</small>
+            <small>Captures are session-only and are lost on reload. The extension observes the final prompts SillyTavern sends through read-only host events, after context-limit truncation.</small>
         </div>`;
     }
 
@@ -280,7 +352,7 @@ function buildStatsHtml(comparison, capturedCount) {
         </div>
         <div class="cacheffstat-row">
             <span class="cacheffstat-label">Messages</span>
-            <span>${comparison.currentMessageCount} vs ${comparison.previousMessageCount}</span>
+            <span>${comparison.currentMessageCount ?? '?'} vs ${comparison.previousMessageCount ?? '?'}</span>
         </div>
         <div class="cacheffstat-row">
             <span class="cacheffstat-label">Total context (current)</span>
@@ -306,7 +378,7 @@ function buildStatsHtml(comparison, capturedCount) {
         <hr class="sysHR">
         <div class="cacheffstat-boundary-label">Around caching end (char ${formatNumber(comparison.cachingEnd)}):</div>
         <div class="cacheffstat-boundary"><span class="cacheffstat-before">${before}</span><span class="cacheffstat-marker">|</span><span class="cacheffstat-after">${after}</span></div>
-        <small>The <span class="cacheffstat-marker">|</span> marks where the two sent prompts diverge: everything before it was already part of the previous prompt (potential cache hit), everything after is new. Only the selected swipe of each message is compared. Captures are session-only; characters are a proxy for tokens (roughly 4 chars ≈ 1 token).</small>
+        <small>The <span class="cacheffstat-marker">|</span> marks where the two sent prompts diverge: everything before it was already part of the previous prompt (potential cache hit), everything after is new. Only selected swipes are ever sent, so alternatives never appear here. Captures are session-only; characters are a proxy for tokens (roughly 4 chars ≈ 1 token).</small>
     </div>`;
 }
 
@@ -469,11 +541,12 @@ async function renderSettings() {
                 </div>
                 <div class="inline-drawer-content">
                     <ul class="margin0">
-                        <li>The extension observes every prompt SillyTavern sends through a read-only generate interceptor. It never modifies messages and never aborts a generation.</li>
-                        <li>Each sent prompt is serialized and kept in memory for this session only. The popup compares the last two sends of the current chat.</li>
+                        <li>The extension observes the final prompts SillyTavern is about to send through two read-only host events (chat completions and text completions) — captured after context-limit truncation and prompt assembly. It never modifies messages and never interferes with generation.</li>
+                        <li>Each sent prompt is kept in memory for this session only. The popup compares the last two sends of the current chat.</li>
                         <li>The longest common prefix of the two prompts is the cacheable portion; everything after the divergence point (the <b>caching end</b>) is new content.</li>
-                        <li>The popup shows 60 characters around the caching end so you can see exactly where the prompts diverge — for example after editing a message or changing a swipe.</li>
-                        <li>Only the selected swipe of each message is compared; alternative swipes are never included.</li>
+                        <li>The popup shows 60 characters around the caching end so you can see exactly where the prompts diverge — for example after editing a message, changing a swipe, or when context truncation drops old messages.</li>
+                        <li>Only selected swipes are ever sent, so alternative swipes never appear in the comparison.</li>
+                        <li>All sends are captured, including background requests (e.g. summarization); the request type is shown when available.</li>
                         <li>Captured prompts are never written to settings or disk and are lost on reload. Characters are a proxy for tokens (roughly 4 chars ≈ 1 token); actual provider caching depends on the provider.</li>
                     </ul>
                 </div>
@@ -512,22 +585,15 @@ async function renderSettings() {
     updateStatsButtonState();
 }
 
-// Read-only generate interceptor: observes every prompt SillyTavern sends.
-// Never modifies the message array and never aborts generation. When the
-// extension is disabled, nothing is captured.
-if (typeof globalThis !== 'undefined') {
-    globalThis.cacheEffStatInterceptor = async function (chatMessages, _contextSize, _abort, type) {
-        if (!settings.enabled) return;
-        try {
-            captureSentPrompt(chatMessages, type);
-        } catch (error) {
-            console.warn(`[${MODULE_NAME}] Failed to capture sent prompt`, error);
-        }
-    };
-}
-
 // Initialize settings
 loadSettings();
+
+// Capture sent prompts through SillyTavern's read-only host events. Both
+// carry the final request data after context-limit truncation:
+// - CHAT_COMPLETION_SETTINGS_READY: generate_data.messages (chat completions)
+// - GENERATE_AFTER_DATA: generate_data.prompt (text completions; dryRun flag)
+eventSource.on(event_types.CHAT_COMPLETION_SETTINGS_READY, onChatCompletionSettingsReady);
+eventSource.on(event_types.GENERATE_AFTER_DATA, onGenerateAfterData);
 
 // Add settings panel to extensions menu and the input button on app ready
 eventSource.on(event_types.APP_READY, async () => {
@@ -558,13 +624,16 @@ console.log(`[${MODULE_NAME}] Extension initialized successfully`);
 if (typeof globalThis !== 'undefined') {
     globalThis.CacheEffStat = {
         MODULE_NAME,
-        serializeSentPrompt,
+        serializeApiMessages,
+        contentToText,
         longestCommonPrefix,
         captureSentPrompt,
         compareSentPrompts,
         getComparison,
         getCapturedCount,
-        currentChatId,
+        currentChatKey,
+        onChatCompletionSettingsReady,
+        onGenerateAfterData,
         buildStatsHtml,
         showStats,
         refreshInputButton,

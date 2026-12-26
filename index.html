@@ -34,11 +34,12 @@
                 </div>
                 <div class="inline-drawer-content">
                     <ul class="margin0">
-                        <li>The extension observes every prompt SillyTavern sends through a read-only generate interceptor. It never modifies messages and never aborts a generation.</li>
-                        <li>Each sent prompt is serialized and kept in memory for this session only. The popup compares the last two sends of the current chat.</li>
+                        <li>The extension observes the final prompts SillyTavern is about to send through two read-only host events (chat completions and text completions) — captured after context-limit truncation and prompt assembly. It never modifies messages and never interferes with generation.</li>
+                        <li>Each sent prompt is kept in memory for this session only. The popup compares the last two sends of the current chat.</li>
                         <li>The longest common prefix of the two prompts is the cacheable portion; everything after the divergence point (the <b>caching end</b>) is new content.</li>
-                        <li>The popup shows 60 characters around the caching end so you can see exactly where the prompts diverge — for example after editing a message or changing a swipe.</li>
-                        <li>Only the selected swipe of each message is compared; alternative swipes are never included.</li>
+                        <li>The popup shows 60 characters around the caching end so you can see exactly where the prompts diverge — for example after editing a message, changing a swipe, or when context truncation drops old messages.</li>
+                        <li>Only selected swipes are ever sent, so alternative swipes never appear in the comparison.</li>
+                        <li>All sends are captured, including background requests (e.g. summarization); the request type is shown when available.</li>
                         <li>Captured prompts are never written to settings or disk and are lost on reload. Characters are a proxy for tokens (roughly 4 chars ≈ 1 token); actual provider caching depends on the provider.</li>
                     </ul>
                 </div>

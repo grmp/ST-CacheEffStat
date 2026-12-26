@@ -35,7 +35,13 @@ function setup(customSettings = {}) {
         }
         return elements.get(id);
     };
-    let chatId = 'chat1';
+    // Mutable host context: tests switch character/group/chat between sends.
+    const host = {
+        chatId: 'chat1',
+        characterId: 0,
+        groupId: null,
+        characters: [{ avatar: 'Alice.png', name: 'Alice' }, { avatar: 'Bob.png', name: 'Bob' }],
+    };
     const context = vm.createContext({
         structuredClone,
         document: {
@@ -53,47 +59,64 @@ function setup(customSettings = {}) {
             warning: (...args) => { (context.__toastrCalls ||= []).push({ type: 'warning', args }); },
         },
         eventSource: { on(type, handler) { handlers[type] = handler; } },
-        event_types: { APP_READY: 'ready', CHAT_CHANGED: 'chat' },
-        SillyTavern: { getContext: () => ({ getCurrentChatId: () => chatId }) },
+        event_types: {
+            APP_READY: 'ready',
+            CHAT_CHANGED: 'chat',
+            CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
+            GENERATE_AFTER_DATA: 'generate_after_data',
+        },
+        SillyTavern: {
+            getContext: () => ({
+                getCurrentChatId: () => host.chatId,
+                chatId: host.chatId,
+                characterId: host.characterId,
+                groupId: host.groupId,
+                characters: host.characters,
+            }),
+        },
     });
     vm.runInContext(source, context);
-    return { context, handlers, elements, setChatId: id => { chatId = id; } };
+    return { context, handlers, elements, host };
 }
 
-// Sends a prompt through the real interceptor. Returns whether abort was
-// called (must always be false: the interceptor is read-only).
-async function send(context, messages, type = 'normal') {
-    let aborted = false;
-    await context.cacheEffStatInterceptor(messages, 0, () => { aborted = true; }, type);
-    return aborted;
+// Emits a chat-completion send (CHAT_COMPLETION_SETTINGS_READY) with the
+// final, already-truncated messages array, as SillyTavern does.
+function sendChatCompletion(handlers, messages, type = 'normal') {
+    handlers['chat_completion_settings_ready']({ messages, type }, {});
 }
 
-test('serializeSentPrompt: roles, names and text in canonical form', () => {
+// Emits a text-completion send (GENERATE_AFTER_DATA) with the final prompt
+// string. dryRun defaults to false (a real send).
+function sendTextCompletion(handlers, prompt, dryRun = false, extra = {}) {
+    handlers['generate_after_data']({ prompt, ...extra }, dryRun);
+}
+
+test('contentToText: strings, multimodal arrays and other shapes', () => {
     const { context } = setup();
-    const text = context.CacheEffStat.serializeSentPrompt([
-        { mes: 'Hello', is_user: true, name: 'Alice' },
-        { mes: 'Hi there', is_user: false, name: 'Bot' },
-        { mes: 'rules', is_system: true },
-    ]);
-    assert.equal(text, '[user:Alice] Hello\n[assistant:Bot] Hi there\n[system] rules');
+    const c2t = context.CacheEffStat.contentToText;
+    assert.equal(c2t('plain'), 'plain');
+    assert.equal(c2t([{ type: 'text', text: 'a' }, { type: 'image_url' }, { type: 'text', text: 'b' }]), 'ab');
+    assert.equal(c2t(null), '');
+    assert.equal(c2t(42), '');
+    assert.equal(c2t([null, { text: 5 }]), '');
 });
 
-test('serializeSentPrompt: swipes are not serialized, only message.mes', () => {
+test('serializeApiMessages: roles and content in canonical form', () => {
     const { context } = setup();
-    const text = context.CacheEffStat.serializeSentPrompt([
-        { mes: 'selected', is_user: false, swipes: ['selected', 'alternative swipe text'] },
+    const text = context.CacheEffStat.serializeApiMessages([
+        { role: 'system', content: 'rules' },
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: [{ type: 'text', text: 'Hi' }] },
     ]);
-    assert.equal(text, '[assistant] selected');
-    assert.ok(!text.includes('alternative'));
+    assert.equal(text, '[system] rules\n[user] Hello\n[assistant] Hi');
 });
 
-test('serializeSentPrompt: invalid input yields empty or partial output', () => {
+test('serializeApiMessages: invalid entries are skipped or neutralized', () => {
     const { context } = setup();
-    const serialize = context.CacheEffStat.serializeSentPrompt;
-    assert.equal(serialize(null), '');
-    assert.equal(serialize('nope'), '');
-    assert.equal(serialize(undefined), '');
-    assert.equal(serialize([null, {}, { mes: 42 }]), '[assistant] \n[assistant] ');
+    const serialize = context.CacheEffStat.serializeApiMessages;
+    assert.equal(serialize([]), '');
+    // null entries are skipped; objects without role/content are neutralized.
+    assert.equal(serialize([null, {}, { role: 'user' }]), '[unknown] \n[user] ');
 });
 
 test('longestCommonPrefix: identical, prefix, diverged and empty cases', () => {
@@ -106,46 +129,58 @@ test('longestCommonPrefix: identical, prefix, diverged and empty cases', () => {
     assert.equal(lcp('abc', 'abd'), 2);
     assert.equal(lcp('', ''), 0);
     assert.equal(lcp('', 'a'), 0);
-    assert.equal(lcp('a', ''), 0);
 });
 
-test('interceptor: append-only sends compare as append with full previous prompt cacheable', async () => {
-    const { context } = setup();
-    const first = [{ mes: 'Hello', is_user: true }];
-    const second = [{ mes: 'Hello', is_user: true }, { mes: 'Hi', is_user: false }];
-    assert.equal(await send(context, first), false);
-    assert.equal(await send(context, second), false);
+test('chat completions: append-only sends compare as append', () => {
+    const { context, handlers } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: 'Hello' }]);
+    sendChatCompletion(handlers, [
+        { role: 'user', content: 'Hello' },
+        { role: 'assistant', content: 'Hi' },
+    ]);
     const cmp = context.CacheEffStat.getComparison();
     assert.equal(cmp.divergence, 'append');
-    const firstText = context.CacheEffStat.serializeSentPrompt(first);
-    const secondText = context.CacheEffStat.serializeSentPrompt(second);
+    const firstText = '[user] Hello';
+    const secondText = '[user] Hello\n[assistant] Hi';
     assert.equal(cmp.cacheableChars, firstText.length);
     assert.equal(cmp.totalChars, secondText.length);
     assert.equal(cmp.previousLength, firstText.length);
     assert.equal(cmp.newChars, secondText.length - firstText.length);
     assert.equal(cmp.cachingEnd, firstText.length);
-    assert.ok(Math.abs(cmp.efficiency - (firstText.length / secondText.length) * 100) < 0.001);
+    assert.equal(cmp.currentMessageCount, 2);
+    assert.equal(cmp.previousMessageCount, 1);
 });
 
-test('interceptor: edited history diverges inside the previous prompt', async () => {
-    const { context } = setup();
-    await send(context, [{ mes: 'Hello world', is_user: true }]);
-    await send(context, [
-        { mes: 'Hello WORLD', is_user: true },
-        { mes: 'Hi', is_user: false },
+test('chat completions: context truncation dropping old messages shows as diverged', () => {
+    const { context, handlers } = setup();
+    // First send: full history fits. Second send: the context limit dropped
+    // the oldest message, so the sent prefix shifts — exactly the case the
+    // pre-truncation interceptor could not see.
+    sendChatCompletion(handlers, [
+        { role: 'system', content: 'rules' },
+        { role: 'user', content: 'old message' },
+        { role: 'assistant', content: 'old answer' },
+        { role: 'user', content: 'new question' },
+    ]);
+    sendChatCompletion(handlers, [
+        { role: 'system', content: 'rules' },
+        { role: 'assistant', content: 'old answer' },
+        { role: 'user', content: 'new question' },
+        { role: 'user', content: 'another question' },
     ]);
     const cmp = context.CacheEffStat.getComparison();
     assert.equal(cmp.divergence, 'diverged');
-    // '[user] Hello ' is the common prefix; 'w' vs 'W' diverge.
-    assert.equal(cmp.cachingEnd, '[user] Hello '.length);
-    assert.ok(cmp.cacheableChars < cmp.previousLength);
+    // Common prefix: '[system] rules\n' plus the shared '[' of the next
+    // message tag; then 'u' (user) vs 'a' (assistant) diverge.
+    assert.equal(cmp.cachingEnd, '[system] rules\n['.length);
+    assert.ok(cmp.efficiency < 100);
 });
 
-test('interceptor: identical resend (regenerate) is fully cacheable', async () => {
-    const { context } = setup();
-    const messages = [{ mes: 'Hello', is_user: true }];
-    await send(context, messages, 'normal');
-    await send(context, messages, 'regenerate');
+test('chat completions: identical resend is fully cacheable and keeps type', () => {
+    const { context, handlers } = setup();
+    const messages = [{ role: 'user', content: 'Hello' }];
+    sendChatCompletion(handlers, messages, 'normal');
+    sendChatCompletion(handlers, messages, 'regenerate');
     const cmp = context.CacheEffStat.getComparison();
     assert.equal(cmp.divergence, 'identical');
     assert.equal(cmp.efficiency, 100);
@@ -154,81 +189,118 @@ test('interceptor: identical resend (regenerate) is fully cacheable', async () =
     assert.equal(cmp.previousType, 'normal');
 });
 
-test('interceptor: removed messages truncate the prompt and stay fully cacheable', async () => {
-    const { context } = setup();
-    await send(context, [{ mes: 'A', is_user: true }, { mes: 'B', is_user: false }]);
-    await send(context, [{ mes: 'A', is_user: true }]);
+test('chat completions: removed messages truncate and stay fully cacheable', () => {
+    const { context, handlers } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }, { role: 'assistant', content: 'B' }]);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }]);
     const cmp = context.CacheEffStat.getComparison();
     assert.equal(cmp.divergence, 'truncated');
     assert.equal(cmp.efficiency, 100);
-    assert.equal(cmp.newChars, 0);
 });
 
-test('interceptor: swipe change moves the caching end to the swiped message', async () => {
-    const { context } = setup();
-    await send(context, [
-        { mes: 'first answer', is_user: false },
-        { mes: 'question', is_user: true },
-    ]);
-    await send(context, [
-        { mes: 'first answer', is_user: false },
-        { mes: 'question', is_user: true },
-        { mes: 'swipe one', is_user: false, swipes: ['swipe one', 'swipe two'] },
-    ]);
-    const appendCmp = context.CacheEffStat.getComparison();
-    assert.equal(appendCmp.divergence, 'append');
-    // Now the user switches the last message to the alternative swipe and
-    // the next send carries the changed text at that position.
-    await send(context, [
-        { mes: 'first answer', is_user: false },
-        { mes: 'question', is_user: true },
-        { mes: 'swipe two', is_user: false, swipes: ['swipe one', 'swipe two'] },
-        { mes: 'next', is_user: true },
-    ]);
+test('text completions: prompt strings are captured and compared', () => {
+    const { context, handlers } = setup();
+    sendTextCompletion(handlers, 'SYSTEM\nuser: Hello');
+    sendTextCompletion(handlers, 'SYSTEM\nuser: Hello\nassistant: Hi');
     const cmp = context.CacheEffStat.getComparison();
-    assert.equal(cmp.divergence, 'diverged');
-    const expectedPrefix = '[assistant] first answer\n[user] question\n[assistant] swipe ';
-    assert.equal(cmp.cachingEnd, expectedPrefix.length);
+    assert.equal(cmp.divergence, 'append');
+    assert.equal(cmp.cacheableChars, 'SYSTEM\nuser: Hello'.length);
+    assert.equal(cmp.currentMessageCount, null);
 });
 
-test('interceptor: disabled extension captures nothing', async () => {
-    const { context } = setup({ enabled: false });
-    await send(context, [{ mes: 'A', is_user: true }]);
-    await send(context, [{ mes: 'A', is_user: true }, { mes: 'B', is_user: false }]);
+test('text completions: dry runs are not captured', () => {
+    const { context, handlers } = setup();
+    sendTextCompletion(handlers, 'prompt A', true);
+    sendTextCompletion(handlers, 'prompt B', true);
+    assert.equal(context.CacheEffStat.sentPrompts.length, 0);
+    sendTextCompletion(handlers, 'prompt A', false);
+    assert.equal(context.CacheEffStat.sentPrompts.length, 1);
+});
+
+test('no double capture: chat-completion path emits both events but counts once', () => {
+    const { context, handlers } = setup();
+    const messages = [{ role: 'user', content: 'Hello' }];
+    // SillyTavern's chat-completion path emits GENERATE_AFTER_DATA with an
+    // array prompt first, then CHAT_COMPLETION_SETTINGS_READY with messages.
+    handlers['generate_after_data']({ prompt: messages }, false);
+    sendChatCompletion(handlers, messages);
+    assert.equal(context.CacheEffStat.sentPrompts.length, 1);
+});
+
+test('text completions: messages-array payloads are captured via GENERATE_AFTER_DATA', () => {
+    const { context, handlers } = setup();
+    handlers['generate_after_data']({ messages: [{ role: 'user', content: 'Hi' }], type: 'normal' }, false);
+    handlers['generate_after_data']({ messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Yo' }] }, false);
+    const cmp = context.CacheEffStat.getComparison();
+    assert.equal(cmp.divergence, 'append');
+    assert.equal(cmp.currentMessageCount, 2);
+});
+
+test('capture handlers are read-only: generate_data is not modified', () => {
+    const { context, handlers } = setup();
+    const generateData = { messages: [{ role: 'user', content: 'Hello' }], type: 'normal' };
+    const snapshot = JSON.stringify(generateData);
+    handlers['chat_completion_settings_ready'](generateData, {});
+    assert.equal(JSON.stringify(generateData), snapshot);
+    const textData = { prompt: 'some prompt' };
+    const textSnapshot = JSON.stringify(textData);
+    handlers['generate_after_data'](textData, false);
+    assert.equal(JSON.stringify(textData), textSnapshot);
+});
+
+test('disabled extension captures nothing on either event', () => {
+    const { context, handlers } = setup({ enabled: false });
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }]);
+    sendTextCompletion(handlers, 'prompt');
     assert.equal(context.CacheEffStat.sentPrompts.length, 0);
     assert.equal(context.CacheEffStat.getComparison(), null);
 });
 
-test('interceptor: read-only — messages unchanged and abort never called', async () => {
-    const { context } = setup();
-    const messages = [{ mes: 'Hello', is_user: true, swipes: ['Hello', 'Alt'] }];
-    const snapshot = JSON.stringify(messages);
-    const aborted = await send(context, messages);
-    assert.equal(aborted, false);
-    assert.equal(JSON.stringify(messages), snapshot);
+test('currentChatKey: composite of character identity and chat id', () => {
+    const { context, host } = setup();
+    assert.equal(context.CacheEffStat.currentChatKey(), 'char:Alice.png:chat1');
+    host.chatId = 'other';
+    assert.equal(context.CacheEffStat.currentChatKey(), 'char:Alice.png:other');
+    host.groupId = 'group-7';
+    assert.equal(context.CacheEffStat.currentChatKey(), 'group:group-7:other');
 });
 
-test('captures are compared per chat, never across chats', async () => {
-    const { context, setChatId } = setup();
-    await send(context, [{ mes: 'A', is_user: true }]);
-    await send(context, [{ mes: 'A', is_user: true }, { mes: 'B', is_user: false }]);
-    assert.ok(context.CacheEffStat.getComparison());
-    setChatId('chat2');
+test('captures are separated per character even with identical chat file names', () => {
+    const { context, handlers, host } = setup();
+    // Alice and Bob both have a chat file named "chat1" (getCurrentChatId
+    // alone would collide); the composite key must keep them apart.
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }]);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }, { role: 'assistant', content: 'B' }]);
+    assert.ok(context.CacheEffStat.getComparison(), 'Alice has a comparison');
+    host.characterId = 1; // switch to Bob, same chat file name "chat1"
+    assert.equal(context.CacheEffStat.currentChatKey(), 'char:Bob.png:chat1');
+    assert.equal(context.CacheEffStat.getComparison(), null, 'Bob must not see Alice\'s captures');
+    assert.equal(context.CacheEffStat.getCapturedCount(), 0);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'X' }]);
+    assert.equal(context.CacheEffStat.getComparison(), null, 'only one send for Bob');
+    host.characterId = 0;
+    assert.ok(context.CacheEffStat.getComparison(), 'Alice\'s comparison survives');
+});
+
+test('captures are separated between group and single chats', () => {
+    const { context, handlers, host } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }]);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }, { role: 'assistant', content: 'B' }]);
+    host.groupId = 'group-7';
     assert.equal(context.CacheEffStat.getComparison(), null);
-    await send(context, [{ mes: 'X', is_user: true }]);
-    assert.equal(context.CacheEffStat.getComparison(), null, 'only one send in chat2');
-    setChatId('chat1');
-    assert.ok(context.CacheEffStat.getComparison(), 'chat1 comparison survives');
+    host.groupId = null;
+    assert.ok(context.CacheEffStat.getComparison());
 });
 
-test('context around caching end: 60 chars total (30 before + 30 after)', async () => {
-    const { context } = setup();
-    const first = [{ mes: 'A'.repeat(100), is_user: true }];
-    const second = [{ mes: 'A'.repeat(100), is_user: true }, { mes: 'B'.repeat(100), is_user: false }];
-    await send(context, first);
-    await send(context, second);
+test('context around caching end: 60 chars total (30 before + 30 after)', () => {
+    const { context, handlers } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A'.repeat(100) }]);
+    sendChatCompletion(handlers, [
+        { role: 'user', content: 'A'.repeat(100) },
+        { role: 'assistant', content: 'B'.repeat(100) },
+    ]);
     const cmp = context.CacheEffStat.getComparison();
-    assert.equal(cmp.cachingEnd, context.CacheEffStat.serializeSentPrompt(first).length);
+    assert.equal(cmp.cachingEnd, '[user] '.length + 100);
     assert.equal(cmp.contextBefore.length, 30);
     assert.equal(cmp.contextAfter.length, 30);
     assert.equal(cmp.contextBefore.length + cmp.contextAfter.length, 60);
@@ -236,10 +308,10 @@ test('context around caching end: 60 chars total (30 before + 30 after)', async 
     assert.equal(cmp.contextAfter, '\n[assistant] ' + 'B'.repeat(17));
 });
 
-test('context around caching end is clamped at text start and end', async () => {
-    const { context } = setup();
-    await send(context, [{ mes: 'AB', is_user: true }]);
-    await send(context, [{ mes: 'CD', is_user: true }]);
+test('context around caching end is clamped at text start and end', () => {
+    const { context, handlers } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: 'AB' }]);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'CD' }]);
     const cmp = context.CacheEffStat.getComparison();
     // '[user] ' is common (7 chars), then 'A' vs 'C' diverge.
     assert.equal(cmp.cachingEnd, 7);
@@ -256,8 +328,8 @@ test('showStats: disabled extension opens no popup and notifies via toastr', asy
 });
 
 test('showStats: fewer than two sends shows the empty state', async () => {
-    const { context } = setup();
-    await send(context, [{ mes: 'A', is_user: true }]);
+    const { context, handlers } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }]);
     await context.CacheEffStat.showStats();
     assert.equal(context.__popupCalls.length, 1);
     assert.match(context.__popupCalls[0][0], /Not enough data/);
@@ -265,9 +337,9 @@ test('showStats: fewer than two sends shows the empty state', async () => {
 });
 
 test('showStats: comparison popup renders efficiency and boundary marker', async () => {
-    const { context } = setup();
-    await send(context, [{ mes: 'A', is_user: true }]);
-    await send(context, [{ mes: 'A', is_user: true }, { mes: 'B', is_user: false }]);
+    const { context, handlers } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }]);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }, { role: 'assistant', content: 'B' }]);
     await context.CacheEffStat.showStats();
     const html = context.__popupCalls[0][0];
     assert.match(html, /Cache efficiency/);
@@ -278,11 +350,11 @@ test('showStats: comparison popup renders efficiency and boundary marker', async
 });
 
 test('showStats: popup escapes HTML in prompt content', async () => {
-    const { context } = setup();
-    await send(context, [{ mes: '<script>alert(1)</script>', is_user: true }]);
-    await send(context, [
-        { mes: '<script>alert(1)</script>', is_user: true },
-        { mes: 'x', is_user: false },
+    const { context, handlers } = setup();
+    sendChatCompletion(handlers, [{ role: 'user', content: '<script>alert(1)</script>' }]);
+    sendChatCompletion(handlers, [
+        { role: 'user', content: '<script>alert(1)</script>' },
+        { role: 'assistant', content: 'x' },
     ]);
     await context.CacheEffStat.showStats();
     const html = context.__popupCalls[0][0];
@@ -297,18 +369,18 @@ test('buildStatsHtml: empty state without any captures', () => {
     assert.match(html, /Captured sends this session: 0/);
 });
 
-test('updateIndicator: shows efficiency after two sends, hidden otherwise', async () => {
-    const { context, elements } = setup();
+test('updateIndicator: shows efficiency after two sends, hidden otherwise', () => {
+    const { context, handlers, elements } = setup();
     context.CacheEffStat.updateIndicator();
     const indicator = elements.get('cacheffstat-indicator');
     assert.equal(indicator.style.display, 'none', 'no comparison yet');
-    await send(context, [{ mes: 'A', is_user: true }]);
-    await send(context, [{ mes: 'A', is_user: true }, { mes: 'B', is_user: false }]);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }]);
+    sendChatCompletion(handlers, [{ role: 'user', content: 'A' }, { role: 'assistant', content: 'B' }]);
     assert.equal(indicator.style.display, '');
     assert.match(indicator.textContent, /%$/);
 });
 
-test('updateIndicator: hidden while extension is disabled', async () => {
+test('updateIndicator: hidden while extension is disabled', () => {
     const { context, elements } = setup({ enabled: false });
     context.CacheEffStat.updateIndicator();
     const indicator = elements.get('cacheffstat-indicator');

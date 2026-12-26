@@ -7,7 +7,6 @@
     "css": "style.css",
     "dark_css": "style.css",
     "author": "grmp",
-    "version": "1.1.0",
-    "homePage": "https://github.com/grmp/ST-CacheEffStat",
-    "generate_interceptor": "cacheEffStatInterceptor"
+    "version": "1.2.0",
+    "homePage": "https://github.com/grmp/ST-CacheEffStat"
 }
