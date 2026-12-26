@@ -95,6 +95,15 @@
     color: var(--danger, #ff9d94);
 }
 
+.cacheffstat-popup .cacheffstat-note {
+    margin: 6px 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--black30a, #00000030);
+    border: 1px solid var(--white20a, #ffffff1f);
+    font-size: 0.9em;
+}
+
 .cacheffstat-popup .cacheffstat-boundary-label {
     margin: 6px 0 4px;
     font-weight: 600;

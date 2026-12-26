@@ -1,5 +1,5 @@
 // Cache Efficiency Statistics Extension for SillyTavern
-// Calculates potential prompt caching efficiency from chat history
+// Compares actually sent prompts to measure potential prompt caching efficiency
 
 const MODULE_NAME = 'CacheEffStat';
 
@@ -9,33 +9,43 @@ const SETTINGS_KEY = 'cacheEffStat';
 // Number of characters shown around the caching end boundary
 const CONTEXT_CHARS = 60;
 
+// Maximum number of sent prompts kept in memory (session-only)
+const MAX_CAPTURED_PROMPTS = 20;
+
 // Default settings
 const defaultSettings = {
-    // Master switch: when off, the input button is hidden and no
-    // statistics are collected.
+    // Master switch: when off, no prompts are captured and no
+    // statistics are calculated.
     enabled: true,
     // Show a small live indicator next to the input button with the
-    // current cache efficiency percentage.
+    // cache efficiency of the last two sends in the current chat.
     showIndicator: true,
 };
 
 // Current settings (loaded from extension_settings)
 let settings = { ...defaultSettings };
 
+// In-memory capture store, session-only. Prompt content is never
+// persisted to extension settings or disk. Each entry: {
+//   seq, chatId, type, timestamp, messageCount, text, length }
+const sentPrompts = [];
+let captureCounter = 0;
+
 // Import required modules
 // Note: Third-party extensions are in public/scripts/extensions/third-party/NAME/
 // So we need to go up 4 levels to reach public/
 import {
-    chat,
-    chat_metadata,
     saveSettingsDebounced,
-    eventSource,
-    event_types,
 } from '../../../../script.js';
 
 import {
     extension_settings,
 } from '../../../../scripts/extensions.js';
+
+import {
+    eventSource,
+    event_types,
+} from '../../../../scripts/events.js';
 
 import {
     callGenericPopup,
@@ -69,99 +79,140 @@ function saveSettings() {
 }
 
 /**
- * Returns the text of a single chat message, using only the selected swipe.
- * Alternative swipes stored in message.swipes are intentionally ignored.
+ * Returns the current chat id via the SillyTavern context. Captures are
+ * compared per chat so switching chats never mixes unrelated prompts.
  */
-function getMessageText(message) {
-    if (!message || typeof message.mes !== 'string') return '';
-    return message.mes;
+function currentChatId() {
+    try {
+        const ctx = globalThis.SillyTavern?.getContext?.();
+        const id = ctx?.getCurrentChatId?.();
+        if (id) return String(id);
+    } catch {
+        // Context unavailable; fall through to the shared fallback id.
+    }
+    return 'unknown';
 }
 
 /**
- * Builds the flat prompt text from all chat messages (selected swipes only).
- * Returns an array of { text, isUser, isSystem, index } entries plus the
- * concatenated full text and per-message start offsets.
+ * Serializes a sent prompt (the message array handed to the generate
+ * interceptor) into one canonical string. Only message.mes is read: that
+ * is the selected swipe, alternatives in message.swipes are never included.
  */
-function buildPromptSegments() {
-    if (!Array.isArray(chat)) return { segments: [], fullText: '' };
-    const segments = [];
-    let fullText = '';
-    for (let i = 0; i < chat.length; i++) {
-        const message = chat[i];
-        const text = getMessageText(message);
-        if (!text) continue;
-        const start = fullText.length;
-        // Separate messages with a newline so boundaries are visible.
-        if (fullText.length > 0) fullText += '\n';
-        fullText += text;
-        segments.push({
-            index: i,
-            text,
-            start: fullText.length - text.length,
-            end: fullText.length,
-            isUser: message.is_user === true,
-            isSystem: message.is_system === true,
-        });
+function serializeSentPrompt(chatMessages) {
+    if (!Array.isArray(chatMessages)) return '';
+    const parts = [];
+    for (const m of chatMessages) {
+        if (!m || typeof m !== 'object') continue;
+        const role = m.is_system ? 'system' : (m.is_user ? 'user' : 'assistant');
+        const name = typeof m.name === 'string' && m.name ? `:${m.name}` : '';
+        const text = typeof m.mes === 'string' ? m.mes : '';
+        parts.push(`[${role}${name}] ${text}`);
     }
-    return { segments, fullText };
+    return parts.join('\n');
 }
 
 /**
- * Calculates cache efficiency statistics for the current chat.
- *
- * Model: when the next request is sent, everything except the latest
- * message is a potential cache hit (it was already part of a previous
- * request). The latest message is the "new" content that breaks the
- * cache prefix. The caching end is the boundary between the two.
- *
- * Swipes are not calculated: only the selected message text (message.mes)
- * is used, never the alternatives in message.swipes.
+ * Length of the longest common prefix of two strings, in characters.
  */
-function calculateCacheStats() {
-    const { segments, fullText } = buildPromptSegments();
-    const totalChars = fullText.length;
+function longestCommonPrefix(a, b) {
+    const max = Math.min(a.length, b.length);
+    let i = 0;
+    while (i < max && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    return i;
+}
 
-    if (segments.length === 0 || totalChars === 0) {
-        return {
-            totalChars: 0,
-            cacheableChars: 0,
-            newChars: 0,
-            efficiency: 0,
-            cachingEnd: 0,
-            contextBefore: '',
-            contextAfter: '',
-            messageCount: 0,
-            lastMessageRole: null,
-        };
-    }
+/**
+ * Stores one sent prompt in the session-only capture store and refreshes
+ * the live indicator.
+ */
+function captureSentPrompt(chatMessages, type) {
+    if (!Array.isArray(chatMessages)) return;
+    const text = serializeSentPrompt(chatMessages);
+    captureCounter++;
+    sentPrompts.push({
+        seq: captureCounter,
+        chatId: currentChatId(),
+        type: typeof type === 'string' && type ? type : 'unknown',
+        timestamp: Date.now(),
+        messageCount: chatMessages.length,
+        text,
+        length: text.length,
+    });
+    while (sentPrompts.length > MAX_CAPTURED_PROMPTS) sentPrompts.shift();
+    console.log(`[${MODULE_NAME}] Captured send #${captureCounter}: ${text.length} chars, type=${type}`);
+    updateIndicator();
+}
 
-    // The last segment is the newest content; everything before it is
-    // potentially cacheable.
-    const lastSegment = segments[segments.length - 1];
-    const cachingEnd = lastSegment.start;
-    const cacheableChars = cachingEnd;
-    const newChars = totalChars - cachingEnd;
+/**
+ * Compares two captured sends. The longest common prefix is the cacheable
+ * portion: a provider with prompt caching can serve it from the cached
+ * previous prompt. Everything after the prefix end is new content; the
+ * prefix end is the caching end.
+ *
+ * divergence kinds:
+ * - identical:  both prompts are equal (e.g. regenerate without changes)
+ * - append:     the previous prompt is a strict prefix of the current one
+ * - truncated:  the current prompt is a strict prefix of the previous one
+ * - diverged:   the prompts differ inside the previous prompt (message
+ *               edited, swipe changed, regenerated content)
+ */
+function compareSentPrompts(current, previous) {
+    const lcp = longestCommonPrefix(current.text, previous.text);
+    const totalChars = current.length;
+    const cacheableChars = lcp;
+    const newChars = totalChars - lcp;
     const efficiency = totalChars > 0 ? (cacheableChars / totalChars) * 100 : 0;
 
+    let divergence;
+    if (current.text === previous.text) divergence = 'identical';
+    else if (lcp === previous.length && totalChars > previous.length) divergence = 'append';
+    else if (lcp === totalChars && totalChars < previous.length) divergence = 'truncated';
+    else divergence = 'diverged';
+
     // Extract CONTEXT_CHARS characters around the caching end boundary:
-    // half before (end of cacheable content), half after (start of new content).
+    // half before (end of the common prefix), half after (divergence).
     const half = Math.floor(CONTEXT_CHARS / 2);
-    const contextStart = Math.max(0, cachingEnd - half);
-    const contextEnd = Math.min(totalChars, cachingEnd + half);
-    const contextBefore = fullText.slice(contextStart, cachingEnd);
-    const contextAfter = fullText.slice(cachingEnd, contextEnd);
+    const contextStart = Math.max(0, lcp - half);
+    const contextEnd = Math.min(totalChars, lcp + half);
 
     return {
         totalChars,
+        previousLength: previous.length,
         cacheableChars,
         newChars,
         efficiency,
-        cachingEnd,
-        contextBefore,
-        contextAfter,
-        messageCount: segments.length,
-        lastMessageRole: lastSegment.isSystem ? 'system' : (lastSegment.isUser ? 'user' : 'assistant'),
+        cachingEnd: lcp,
+        contextBefore: current.text.slice(contextStart, lcp),
+        contextAfter: current.text.slice(lcp, contextEnd),
+        divergence,
+        currentSeq: current.seq,
+        previousSeq: previous.seq,
+        currentType: current.type,
+        previousType: previous.type,
+        currentTimestamp: current.timestamp,
+        previousTimestamp: previous.timestamp,
+        currentMessageCount: current.messageCount,
+        previousMessageCount: previous.messageCount,
     };
+}
+
+/**
+ * Comparison of the last two sends of the current chat, or null when
+ * fewer than two prompts were captured for it this session.
+ */
+function getComparison() {
+    const chatId = currentChatId();
+    const mine = sentPrompts.filter(p => p.chatId === chatId);
+    if (mine.length < 2) return null;
+    return compareSentPrompts(mine[mine.length - 1], mine[mine.length - 2]);
+}
+
+/**
+ * Number of prompts captured this session for the current chat.
+ */
+function getCapturedCount() {
+    const chatId = currentChatId();
+    return sentPrompts.filter(p => p.chatId === chatId).length;
 }
 
 /**
@@ -169,6 +220,17 @@ function calculateCacheStats() {
  */
 function formatNumber(n) {
     return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/**
+ * Formats a timestamp as local time for the comparison header.
+ */
+function formatTimestamp(ts) {
+    try {
+        return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch {
+        return '?';
+    }
 }
 
 /**
@@ -183,59 +245,74 @@ function escapeHtml(text) {
         .replace(/'/g, '&#39;');
 }
 
+const DIVERGENCE_NOTES = {
+    append: 'Append-only: the previous prompt is fully contained in the current one — ideal for caching.',
+    identical: 'Identical prompts (e.g. regenerate or swipe without changes) — fully cacheable.',
+    truncated: 'The current prompt is a prefix of the previous one (messages were removed) — fully cacheable.',
+    diverged: 'The prompts diverge inside the previous prompt (message edited, swipe changed or regenerated) — the cache breaks at the marked position.',
+};
+
 /**
- * Builds the HTML for the statistics popup.
+ * Builds the HTML for the statistics popup. `comparison` is null when
+ * fewer than two sends were captured for the current chat.
  */
-function buildStatsHtml(stats) {
-    if (stats.messageCount === 0) {
+function buildStatsHtml(comparison, capturedCount) {
+    if (!comparison) {
         return `<div class="cacheffstat-popup">
-            <p>No messages in this chat yet.</p>
+            <p>Not enough data for a comparison in this chat yet.</p>
+            <p>Captured sends this session: ${formatNumber(capturedCount)}. At least two sent prompts are needed — send another message and reopen this popup.</p>
+            <small>Captures are session-only and are lost on reload. The extension observes sent prompts through a read-only generate interceptor.</small>
         </div>`;
     }
 
-    const efficiencyClass = stats.efficiency >= 80 ? 'cacheffstat-good'
-        : stats.efficiency >= 50 ? 'cacheffstat-medium'
+    const efficiencyClass = comparison.efficiency >= 80 ? 'cacheffstat-good'
+        : comparison.efficiency >= 50 ? 'cacheffstat-medium'
         : 'cacheffstat-low';
 
     // Visible marker for the boundary between before/after context.
-    const before = escapeHtml(stats.contextBefore);
-    const after = escapeHtml(stats.contextAfter);
+    const before = escapeHtml(comparison.contextBefore);
+    const after = escapeHtml(comparison.contextAfter);
 
     return `<div class="cacheffstat-popup">
         <div class="cacheffstat-row">
+            <span class="cacheffstat-label">Compared sends</span>
+            <span>#${comparison.currentSeq} (${escapeHtml(comparison.currentType)}, ${formatTimestamp(comparison.currentTimestamp)}) vs #${comparison.previousSeq} (${escapeHtml(comparison.previousType)}, ${formatTimestamp(comparison.previousTimestamp)})</span>
+        </div>
+        <div class="cacheffstat-row">
             <span class="cacheffstat-label">Messages</span>
-            <span>${stats.messageCount}</span>
+            <span>${comparison.currentMessageCount} vs ${comparison.previousMessageCount}</span>
         </div>
         <div class="cacheffstat-row">
-            <span class="cacheffstat-label">Last message</span>
-            <span>${escapeHtml(stats.lastMessageRole || '?')}</span>
+            <span class="cacheffstat-label">Total context (current)</span>
+            <span>${formatNumber(comparison.totalChars)} chars</span>
         </div>
         <div class="cacheffstat-row">
-            <span class="cacheffstat-label">Total context</span>
-            <span>${formatNumber(stats.totalChars)} chars</span>
+            <span class="cacheffstat-label">Previous prompt</span>
+            <span>${formatNumber(comparison.previousLength)} chars</span>
         </div>
         <div class="cacheffstat-row">
-            <span class="cacheffstat-label">Cacheable</span>
-            <span>${formatNumber(stats.cacheableChars)} chars</span>
+            <span class="cacheffstat-label">Cacheable (common prefix)</span>
+            <span>${formatNumber(comparison.cacheableChars)} chars</span>
         </div>
         <div class="cacheffstat-row">
             <span class="cacheffstat-label">New (uncached)</span>
-            <span>${formatNumber(stats.newChars)} chars</span>
+            <span>${formatNumber(comparison.newChars)} chars</span>
         </div>
         <div class="cacheffstat-row cacheffstat-efficiency ${efficiencyClass}">
             <span class="cacheffstat-label">Cache efficiency</span>
-            <span><strong>${stats.efficiency.toFixed(1)}%</strong></span>
+            <span><strong>${comparison.efficiency.toFixed(1)}%</strong></span>
         </div>
+        <div class="cacheffstat-note">${DIVERGENCE_NOTES[comparison.divergence]}</div>
         <hr class="sysHR">
-        <div class="cacheffstat-boundary-label">Around caching end (char ${formatNumber(stats.cachingEnd)}):</div>
+        <div class="cacheffstat-boundary-label">Around caching end (char ${formatNumber(comparison.cachingEnd)}):</div>
         <div class="cacheffstat-boundary"><span class="cacheffstat-before">${before}</span><span class="cacheffstat-marker">|</span><span class="cacheffstat-after">${after}</span></div>
-        <small>The <span class="cacheffstat-marker">|</span> marks the caching end: everything before it is a potential cache hit, everything after is new content. Swipes are not included.</small>
+        <small>The <span class="cacheffstat-marker">|</span> marks where the two sent prompts diverge: everything before it was already part of the previous prompt (potential cache hit), everything after is new. Only the selected swipe of each message is compared. Captures are session-only; characters are a proxy for tokens (roughly 4 chars ≈ 1 token).</small>
     </div>`;
 }
 
 /**
  * Opens the statistics popup. Respects the master switch: when the
- * extension is disabled, no chat content is read and no statistics are
+ * extension is disabled, no prompt content is read and no statistics are
  * calculated, regardless of which UI triggered the call.
  */
 async function showStats() {
@@ -246,31 +323,32 @@ async function showStats() {
         }
         return;
     }
-    const stats = calculateCacheStats();
-    await callGenericPopup(buildStatsHtml(stats), POPUP_TYPE.TEXT, '', { wide: true, large: true });
+    await callGenericPopup(buildStatsHtml(getComparison(), getCapturedCount()), POPUP_TYPE.TEXT, '', { wide: true, large: true });
 }
 
 /**
- * Updates the small live indicator next to the input button.
+ * Updates the small live indicator next to the input button from the
+ * comparison of the last two sends in the current chat.
  */
 function updateIndicator() {
+    if (typeof document === 'undefined') return;
     const indicator = document.getElementById('cacheffstat-indicator');
     if (!indicator) return;
     if (!settings.enabled || !settings.showIndicator) {
         indicator.style.display = 'none';
         return;
     }
-    const stats = calculateCacheStats();
-    if (stats.messageCount === 0) {
+    const comparison = getComparison();
+    if (!comparison) {
         indicator.style.display = 'none';
         return;
     }
     indicator.style.display = '';
-    indicator.textContent = `${stats.efficiency.toFixed(0)}%`;
-    indicator.title = `Cache efficiency: ${stats.efficiency.toFixed(1)}% (${formatNumber(stats.cacheableChars)} of ${formatNumber(stats.totalChars)} chars cacheable)`;
+    indicator.textContent = `${comparison.efficiency.toFixed(0)}%`;
+    indicator.title = `Cache efficiency of the last two sends: ${comparison.efficiency.toFixed(1)}% (${formatNumber(comparison.cacheableChars)} of ${formatNumber(comparison.totalChars)} chars common prefix)`;
     indicator.className = 'cacheffstat-indicator '
-        + (stats.efficiency >= 80 ? 'cacheffstat-good'
-            : stats.efficiency >= 50 ? 'cacheffstat-medium'
+        + (comparison.efficiency >= 80 ? 'cacheffstat-good'
+            : comparison.efficiency >= 50 ? 'cacheffstat-medium'
             : 'cacheffstat-low');
 }
 
@@ -367,14 +445,14 @@ async function renderSettings() {
                     <input id="cacheffstat_enabled" type="checkbox">
                     <span>Enabled</span>
                 </label>
-                <small>Shows a button next to the message input that opens cache efficiency statistics for the current chat. When off, the button is hidden and nothing is calculated.</small>
+                <small>Shows a button next to the message input that opens cache efficiency statistics. When off, no prompts are captured and nothing is calculated.</small>
             </div>
             <div class="marginBot5">
                 <label class="checkbox_label" for="cacheffstat_show_indicator">
                     <input id="cacheffstat_show_indicator" type="checkbox">
                     <span>Show live indicator</span>
                 </label>
-                <small>Displays a small percentage badge next to the input button with the current cache efficiency. Updates when the chat changes.</small>
+                <small>Displays a small percentage badge next to the input button with the cache efficiency of the last two sent prompts in this chat.</small>
             </div>
             <hr class="sysHR">
             <div class="marginBot5">
@@ -391,11 +469,12 @@ async function renderSettings() {
                 </div>
                 <div class="inline-drawer-content">
                     <ul class="margin0">
-                        <li>The extension treats everything except the latest message as a potential cache hit: that content was already part of previous requests and a provider with prompt caching can reuse it.</li>
-                        <li>The latest message is the new, uncached content. The boundary between the two is the <b>caching end</b>.</li>
-                        <li>The popup shows 60 characters around the caching end so you can see exactly where the boundary falls.</li>
-                        <li>Swipes (alternative message versions) are not calculated; only the selected message text counts.</li>
-                        <li>Characters are used as a proxy for tokens (roughly 4 chars ≈ 1 token). Actual provider caching depends on the provider's own tokenization and minimum cache sizes.</li>
+                        <li>The extension observes every prompt SillyTavern sends through a read-only generate interceptor. It never modifies messages and never aborts a generation.</li>
+                        <li>Each sent prompt is serialized and kept in memory for this session only. The popup compares the last two sends of the current chat.</li>
+                        <li>The longest common prefix of the two prompts is the cacheable portion; everything after the divergence point (the <b>caching end</b>) is new content.</li>
+                        <li>The popup shows 60 characters around the caching end so you can see exactly where the prompts diverge — for example after editing a message or changing a swipe.</li>
+                        <li>Only the selected swipe of each message is compared; alternative swipes are never included.</li>
+                        <li>Captured prompts are never written to settings or disk and are lost on reload. Characters are a proxy for tokens (roughly 4 chars ≈ 1 token); actual provider caching depends on the provider.</li>
                     </ul>
                 </div>
             </div>
@@ -412,6 +491,7 @@ async function renderSettings() {
             saveSettings();
             refreshInputButton();
             updateStatsButtonState();
+            updateIndicator();
         });
     }
 
@@ -432,6 +512,20 @@ async function renderSettings() {
     updateStatsButtonState();
 }
 
+// Read-only generate interceptor: observes every prompt SillyTavern sends.
+// Never modifies the message array and never aborts generation. When the
+// extension is disabled, nothing is captured.
+if (typeof globalThis !== 'undefined') {
+    globalThis.cacheEffStatInterceptor = async function (chatMessages, _contextSize, _abort, type) {
+        if (!settings.enabled) return;
+        try {
+            captureSentPrompt(chatMessages, type);
+        } catch (error) {
+            console.warn(`[${MODULE_NAME}] Failed to capture sent prompt`, error);
+        }
+    };
+}
+
 // Initialize settings
 loadSettings();
 
@@ -447,25 +541,14 @@ eventSource.on(event_types.APP_READY, async () => {
     refreshInputButton();
 });
 
-// Refresh UI on chat change: the indicator and stats depend on chat content
+// Refresh UI on chat change: captures are compared per chat, so the
+// indicator and stats depend on which chat is open.
 eventSource.on(event_types.CHAT_CHANGED, async () => {
     const container = document.querySelector('#extensions_settings #cacheffstat-settings');
     if (container) {
         await renderSettings();
     }
     refreshInputButton();
-});
-
-// Refresh the indicator when a message is received or edited
-eventSource.on(event_types.MESSAGE_RECEIVED, () => {
-    updateIndicator();
-});
-
-eventSource.on(event_types.MESSAGE_EDITED, () => {
-    updateIndicator();
-});
-
-eventSource.on(event_types.MESSAGE_DELETED, () => {
     updateIndicator();
 });
 
@@ -475,9 +558,13 @@ console.log(`[${MODULE_NAME}] Extension initialized successfully`);
 if (typeof globalThis !== 'undefined') {
     globalThis.CacheEffStat = {
         MODULE_NAME,
-        calculateCacheStats,
-        buildPromptSegments,
-        getMessageText,
+        serializeSentPrompt,
+        longestCommonPrefix,
+        captureSentPrompt,
+        compareSentPrompts,
+        getComparison,
+        getCapturedCount,
+        currentChatId,
         buildStatsHtml,
         showStats,
         refreshInputButton,
@@ -487,6 +574,7 @@ if (typeof globalThis !== 'undefined') {
         saveSettings,
         get settings() { return settings; },
         set settings(value) { settings = value; },
+        get sentPrompts() { return sentPrompts; },
         CONTEXT_CHARS,
     };
 }
