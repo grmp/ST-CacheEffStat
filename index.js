@@ -234,9 +234,18 @@ function buildStatsHtml(stats) {
 }
 
 /**
- * Opens the statistics popup.
+ * Opens the statistics popup. Respects the master switch: when the
+ * extension is disabled, no chat content is read and no statistics are
+ * calculated, regardless of which UI triggered the call.
  */
 async function showStats() {
+    if (!settings.enabled) {
+        console.warn(`[${MODULE_NAME}] Statistics requested while extension is disabled`);
+        if (typeof toastr !== 'undefined') {
+            toastr.info('Cache Efficiency Statistics is disabled. Enable it in the extension settings.', MODULE_NAME);
+        }
+        return;
+    }
     const stats = calculateCacheStats();
     await callGenericPopup(buildStatsHtml(stats), POPUP_TYPE.TEXT, '', { wide: true, large: true });
 }
@@ -318,6 +327,23 @@ function refreshInputButton() {
 }
 
 /**
+ * Reflects the master switch on the "Show statistics now" button in the
+ * settings panel: when the extension is disabled, the button is shown as
+ * disabled. The click path is additionally guarded in showStats().
+ */
+function updateStatsButtonState() {
+    if (typeof document === 'undefined') return;
+    const statsButton = document.getElementById('cacheffstat_show_stats_button');
+    if (!statsButton) return;
+    const disabled = !settings.enabled;
+    statsButton.classList.toggle('cacheffstat-disabled', disabled);
+    statsButton.setAttribute('aria-disabled', String(disabled));
+    statsButton.title = disabled
+        ? 'Enable the extension to show statistics'
+        : 'Show cache efficiency statistics';
+}
+
+/**
  * Renders the extension settings UI into the extensions panel.
  */
 async function renderSettings() {
@@ -385,6 +411,7 @@ async function renderSettings() {
             settings.enabled = enabledInput.checked;
             saveSettings();
             refreshInputButton();
+            updateStatsButtonState();
         });
     }
 
@@ -402,6 +429,7 @@ async function renderSettings() {
     if (statsButton) {
         statsButton.addEventListener('click', () => { showStats(); });
     }
+    updateStatsButtonState();
 }
 
 // Initialize settings
@@ -454,6 +482,7 @@ if (typeof globalThis !== 'undefined') {
         showStats,
         refreshInputButton,
         updateIndicator,
+        updateStatsButtonState,
         loadSettings,
         saveSettings,
         get settings() { return settings; },

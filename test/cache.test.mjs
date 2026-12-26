@@ -11,16 +11,28 @@ function setup(initialChat = [], customSettings = {}) {
     const handlers = {};
     const elements = new Map();
     const element = id => {
-        if (!elements.has(id)) elements.set(id, {
-            value: '', checked: false, innerHTML: '', textContent: '', title: '',
-            dataset: {}, style: {}, listeners: {}, className: '',
-            classList: { toggle() {}, contains: () => false },
-            querySelector: () => null,
-            querySelectorAll: () => [],
-            appendChild() {},
-            remove() {},
-            addEventListener(type, handler) { this.listeners[type] = handler; },
-        });
+        if (!elements.has(id)) {
+            const classes = new Set();
+            const attrs = {};
+            elements.set(id, {
+                value: '', checked: false, innerHTML: '', textContent: '', title: '',
+                dataset: {}, style: {}, listeners: {}, className: '',
+                classList: {
+                    toggle(cls, force) {
+                        const shouldAdd = force === undefined ? !classes.has(cls) : force;
+                        if (shouldAdd) classes.add(cls); else classes.delete(cls);
+                    },
+                    contains: cls => classes.has(cls),
+                },
+                setAttribute(name, value) { attrs[name] = String(value); },
+                getAttribute(name) { return name in attrs ? attrs[name] : null; },
+                querySelector: () => null,
+                querySelectorAll: () => [],
+                appendChild() {},
+                remove() {},
+                addEventListener(type, handler) { this.listeners[type] = handler; },
+            });
+        }
         return elements.get(id);
     };
     const context = vm.createContext({
@@ -35,6 +47,10 @@ function setup(initialChat = [], customSettings = {}) {
         extension_settings: { cacheEffStat: customSettings },
         POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
         callGenericPopup: async (...args) => { (context.__popupCalls ||= []).push(args); return true; },
+        toastr: {
+            info: (...args) => { (context.__toastrCalls ||= []).push({ type: 'info', args }); },
+            warning: (...args) => { (context.__toastrCalls ||= []).push({ type: 'warning', args }); },
+        },
         eventSource: { on(type, handler) { handlers[type] = handler; } },
         event_types: {
             APP_READY: 'ready',
@@ -238,4 +254,48 @@ test('default settings are enabled with indicator', () => {
     // so defaults apply after loadSettings merges them.
     assert.equal(context.CacheEffStat.settings.enabled, true);
     assert.equal(context.CacheEffStat.settings.showIndicator, true);
+});
+
+test('showStats does not read chat or open a popup while disabled', async () => {
+    const { context } = setup([
+        { mes: 'hello', is_user: true },
+        { mes: 'world', is_user: false },
+    ], { enabled: false });
+    await context.CacheEffStat.showStats();
+    assert.equal(context.__popupCalls, undefined, 'popup must not open while disabled');
+});
+
+test('showStats notifies via toastr while disabled', async () => {
+    const { context } = setup([
+        { mes: 'hello', is_user: true },
+    ], { enabled: false });
+    await context.CacheEffStat.showStats();
+    assert.equal(context.__toastrCalls.length, 1);
+    assert.equal(context.__toastrCalls[0].type, 'info');
+});
+
+test('showStats opens the popup while enabled', async () => {
+    const { context } = setup([
+        { mes: 'hello', is_user: true },
+        { mes: 'world', is_user: false },
+    ]);
+    await context.CacheEffStat.showStats();
+    assert.equal(context.__popupCalls.length, 1);
+    assert.match(context.__popupCalls[0][0], /cacheffstat-popup/);
+});
+
+test('updateStatsButtonState marks the stats button disabled while extension is off', () => {
+    const { context, elements } = setup([], { enabled: false });
+    context.CacheEffStat.updateStatsButtonState();
+    const button = elements.get('cacheffstat_show_stats_button');
+    assert.ok(button.classList.contains('cacheffstat-disabled'));
+    assert.equal(button.getAttribute('aria-disabled'), 'true');
+});
+
+test('updateStatsButtonState clears the disabled state while extension is on', () => {
+    const { context, elements } = setup([], { enabled: true });
+    context.CacheEffStat.updateStatsButtonState();
+    const button = elements.get('cacheffstat_show_stats_button');
+    assert.ok(!button.classList.contains('cacheffstat-disabled'));
+    assert.equal(button.getAttribute('aria-disabled'), 'false');
 });

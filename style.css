@@ -55,6 +55,13 @@
     margin-bottom: 5px;
 }
 
+/* Disabled state of the settings panel stats button while the extension
+   is turned off (toggle via updateStatsButtonState in index.js). */
+.cacheffstat-settings .cacheffstat-disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
 /* Statistics popup. */
 .cacheffstat-popup {
     text-align: left;

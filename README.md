@@ -60,9 +60,9 @@ The popup displays 60 characters around the caching end — 30 characters of cac
 
 Found in **Extensions → Cache Efficiency Statistics**:
 
-- **Enabled** (default: on): Shows/hides the input toolbar button. When off, nothing is calculated.
+- **Enabled** (default: on): Shows/hides the input toolbar button. When off, nothing is calculated — this master switch applies to every entry point: the input button is removed, and requesting statistics (e.g. via the settings panel or the debug API) does not read chat content or open the popup.
 - **Show live indicator** (default: on): Displays a small percentage badge next to the input button, color-coded by efficiency (green ≥ 80%, yellow ≥ 50%, red < 50%). Updates on chat change and message events.
-- **Show statistics now** (button): Opens the same statistics popup as the input button.
+- **Show statistics now** (button): Opens the same statistics popup as the input button. Shown as disabled while the extension is turned off.
 - **How it works**: Collapsible summary of the calculation model.
 
 ## Files

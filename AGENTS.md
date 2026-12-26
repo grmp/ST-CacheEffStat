@@ -40,7 +40,12 @@ message input and a settings panel.
   before + 30 after the boundary), clamped at text start/end. The `|` marker in the popup
   divides cacheable from new content. Message content is HTML-escaped via `escapeHtml`.
 - **Enabled is the master switch.** When `settings.enabled` is false, the input button
-  and indicator are removed from the DOM and no statistics are collected.
+  and indicator are removed from the DOM and no statistics are collected. `showStats()`
+  guards on `settings.enabled` before reading any chat content — no statistics popup is
+  calculated or opened while disabled, regardless of which UI triggered the call (input
+  button, settings panel, debug API); a toastr info explains the state.
+  `updateStatsButtonState()` renders the settings panel's "Show statistics now" button
+  as disabled (`cacheffstat-disabled` class + `aria-disabled`) while the extension is off.
 - **No new dependencies.** The extension stays plain JS without a build.
 
 ## Development workflow
